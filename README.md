@@ -1,6 +1,6 @@
-# KIX USB Flasher 1.2.1V
+# KIX USB Flasher 1.2.2V
 
-**KIX USB Flasher** is an Android USB-OTG utility for writing a prepared disk image to a USB Mass Storage drive, or preparing a FAT32 USB volume. Version **1.2.1V** improves compatibility with USB drives that reject the optional SCSI cache-synchronization command, while preserving strict handling of real storage errors.
+**KIX USB Flasher** is an Android USB-OTG utility for writing a prepared disk image to a USB Mass Storage drive, or preparing a FAT32 USB volume. Version **1.2.2V** applies optional SCSI cache-synchronization compatibility handling to both FAT32 formatting and RAW ISO flashing, and keeps progress below 100% until finalization is complete.
 
 ## Features
 
@@ -15,7 +15,7 @@
 - Set a volume label and choose quick or full zero formatting.
 - Write and read back key FAT32, MBR, and GPT metadata.
 - Use SCSI REQUEST SENSE to identify unsupported cache synchronization; only confirmed unsupported-command/unsupported-field responses are tolerated.
-- Keep format progress below 100% until metadata verification and finalization complete.
+- Keep format and RAW ISO flash progress below 100% until verification and finalization complete.
 - Detect USB disconnects and stop safely without automatically replaying uncertain writes.
 - Reuse fixed transfer buffers to keep working memory bounded.
 - Build for ARMv7 (32-bit) and ARM64; no root or network permission is required.

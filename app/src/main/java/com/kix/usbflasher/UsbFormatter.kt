@@ -163,9 +163,16 @@ internal object UsbFormatter {
         }
         val fat1 = layout.partitionStart + RESERVED_SECTORS
         val fat2 = fat1 + layout.fatSectors
+        val dataStart = fat2 + layout.fatSectors
 
         storage.writeBlocks(fat1, fatFirstSector)
         storage.writeBlocks(fat2, fatFirstSector)
+        val rootDirectory = ByteArray(blockSize).apply {
+            val labelBytes = normalizeLabel(volumeLabel).toByteArray(Charsets.US_ASCII)
+            System.arraycopy(labelBytes, 0, this, 0, min(labelBytes.size, 11))
+            this[11] = 0x08
+        }
+        writeAndVerify(storage, dataStart, rootDirectory)
         writeAndVerify(storage, layout.partitionStart, bootSector)
         writeAndVerify(storage, layout.partitionStart + 1L, fsInfo)
         writeAndVerify(storage, layout.partitionStart + 6L, bootSector)
@@ -190,6 +197,18 @@ internal object UsbFormatter {
             writeAndVerify(storage, capacity.blockCount - 1L, backupHeader)
             writeAndVerify(storage, 2L, entries)
             writeAndVerify(storage, 1L, primaryHeader)
+        }
+
+        if (scheme == UsbPartitionScheme.MBR) {
+            // Remove stale GPT metadata when converting an existing GPT drive to MBR.
+            val zeroSector = ByteArray(blockSize)
+            writeAndVerify(storage, 1L, zeroSector)
+            writeAndVerify(storage, 2L, zeroSector)
+            writeAndVerify(storage, capacity.blockCount - 1L, zeroSector)
+            val oldBackupEntriesLba = capacity.blockCount - 1L - layout.entrySectors.toLong()
+            if (oldBackupEntriesLba > 0L) {
+                writeAndVerify(storage, oldBackupEntriesLba, ByteArray(layout.entrySectors * blockSize))
+            }
         }
 
         val mbr = createMbr(blockSize, capacity.blockCount, layout, scheme)

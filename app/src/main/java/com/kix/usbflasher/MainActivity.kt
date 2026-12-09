@@ -469,7 +469,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun requestUsbPermissionOrFlash(device: UsbDevice) {\n        pendingIsFormat = isFormatMode()
+    private fun requestUsbPermissionOrFlash(device: UsbDevice) {
+        pendingIsFormat = isFormatMode()
         pendingDevice = device
         if (usbManager.hasPermission(device)) {
             if (pendingIsFormat) startFormat(device) else startFlash(device)

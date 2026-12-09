@@ -640,6 +640,7 @@ class MainActivity : Activity() {
         showStatus("Opening USB drive for formatting…")
 
         worker.execute {
+            var cacheSyncSupported = true
             try {
                 UsbMassStorage.open(usbManager, device).use { storage ->
                     val capacity = storage.readCapacity()
@@ -649,14 +650,13 @@ class MainActivity : Activity() {
                             ". Preparing $scheme / FAT32…"
                     }
                     var lastShownPercent = -1
-                    UsbFormatter.format(storage, scheme, label, clusterBytes, quick, bootTarget) { completed, total ->
+                    cacheSyncSupported = UsbFormatter.format(storage, scheme, label, clusterBytes, quick, bootTarget) { completed, total ->
                         val percent = FlashPlanner.progressPercent(completed, total)
                         if (percent != lastShownPercent || completed >= total) {
                             lastShownPercent = percent
                             postUi {
                                 progressBar.progress = percent
-                                progressLabel.text = percent.toString() + "%  •  " +
-                                    formatBytes(completed) + " / " + formatBytes(total)
+                                progressLabel.text = percent.toString() + "%  •  Formatting USB…"
                                 statusLabel.text = "Formatting and verifying FAT32 metadata…"
                             }
                         }
@@ -670,7 +670,13 @@ class MainActivity : Activity() {
                         UsbBootTarget.LEGACY_BIOS -> "Legacy BIOS layout"
                         UsbBootTarget.UEFI -> "UEFI / EFI System Partition layout"
                     }
-                    showStatus("USB formatted successfully: $profileName, $scheme / FAT32. No KIX OS bootloader was installed.")
+                    val completionMessage = if (cacheSyncSupported) {
+                        "USB formatted successfully: $profileName, $scheme / FAT32. No KIX OS bootloader was installed."
+                    } else {
+                        "USB formatted and metadata verified: $profileName, $scheme / FAT32. " +
+                            "This drive does not support the optional cache-sync command. No KIX OS bootloader was installed."
+                    }
+                    showStatus(completionMessage)
                     Toast.makeText(this, "USB format completed.", Toast.LENGTH_LONG).show()
                 }
             } catch (error: Exception) {

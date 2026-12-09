@@ -10,6 +10,23 @@ import kotlin.math.min
 
 internal enum class UsbPartitionScheme { MBR, GPT }
 
+internal enum class UsbBootTarget {
+    DATA_ONLY,
+    LEGACY_BIOS,
+    UEFI;
+
+    fun resolveScheme(requested: UsbPartitionScheme): UsbPartitionScheme = when (this) {
+        DATA_ONLY -> requested
+        LEGACY_BIOS -> UsbPartitionScheme.MBR
+        UEFI -> UsbPartitionScheme.GPT
+    }
+
+    fun gptPartitionTypeGuid(): String = when (this) {
+        UEFI -> "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+        else -> "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
+    }
+}
+
 internal data class UsbFormatLayout(
     val partitionStart: Long,
     val partitionBlocks: Long,
@@ -121,11 +138,13 @@ internal object UsbFormatter {
         volumeLabel: String,
         requestedClusterBytes: Int,
         quickFormat: Boolean,
+        bootTarget: UsbBootTarget,
         onProgress: (Long, Long) -> Unit
     ) {
         val capacity = storage.readCapacity()
+        val effectiveScheme = bootTarget.resolveScheme(scheme)
         val layout = try {
-            calculateLayout(capacity.blockCount, capacity.blockSize, scheme, requestedClusterBytes)
+            calculateLayout(capacity.blockCount, capacity.blockSize, effectiveScheme, requestedClusterBytes)
         } catch (error: IllegalArgumentException) {
             throw IOException(error.message ?: "Unable to calculate a safe FAT32 layout.", error)
         }
@@ -165,23 +184,23 @@ internal object UsbFormatter {
         val fat2 = fat1 + layout.fatSectors
         val dataStart = fat2 + layout.fatSectors
 
-        storage.writeBlocks(fat1, fatFirstSector)
-        storage.writeBlocks(fat2, fatFirstSector)
         val rootDirectory = ByteArray(blockSize).apply {
             val labelBytes = normalizeLabel(volumeLabel).toByteArray(Charsets.US_ASCII)
             System.arraycopy(labelBytes, 0, this, 0, min(labelBytes.size, 11))
             this[11] = 0x08
         }
-        writeAndVerify(storage, dataStart, rootDirectory)
-        writeAndVerify(storage, layout.partitionStart, bootSector)
-        writeAndVerify(storage, layout.partitionStart + 1L, fsInfo)
-        writeAndVerify(storage, layout.partitionStart + 6L, bootSector)
-        writeAndVerify(storage, layout.partitionStart + 7L, fsInfo)
+        writeAndVerify(storage, fat1, fatFirstSector, blockSize)
+        writeAndVerify(storage, fat2, fatFirstSector, blockSize)
+        writeAndVerify(storage, dataStart, rootDirectory, blockSize)
+        writeAndVerify(storage, layout.partitionStart, bootSector, blockSize)
+        writeAndVerify(storage, layout.partitionStart + 1L, fsInfo, blockSize)
+        writeAndVerify(storage, layout.partitionStart + 6L, bootSector, blockSize)
+        writeAndVerify(storage, layout.partitionStart + 7L, fsInfo, blockSize)
 
-        if (scheme == UsbPartitionScheme.GPT) {
+        if (effectiveScheme == UsbPartitionScheme.GPT) {
             val diskGuid = UUID.randomUUID()
             val partitionGuid = UUID.randomUUID()
-            val entries = createGptEntries(blockSize, layout, partitionGuid)
+            val entries = createGptEntries(blockSize, layout, partitionGuid, bootTarget)
             val entriesCrc = crc32(entries)
             val backupHeader = createGptHeader(
                 blockSize, capacity.blockCount - 1L, 1L, layout.partitionStart,
@@ -193,26 +212,26 @@ internal object UsbFormatter {
                 layout.partitionStart + layout.partitionBlocks - 1L, diskGuid,
                 2L, entriesCrc
             )
-            writeAndVerify(storage, layout.backupEntriesLba, entries)
-            writeAndVerify(storage, capacity.blockCount - 1L, backupHeader)
-            writeAndVerify(storage, 2L, entries)
-            writeAndVerify(storage, 1L, primaryHeader)
+            writeAndVerify(storage, layout.backupEntriesLba, entries, blockSize)
+            writeAndVerify(storage, capacity.blockCount - 1L, backupHeader, blockSize)
+            writeAndVerify(storage, 2L, entries, blockSize)
+            writeAndVerify(storage, 1L, primaryHeader, blockSize)
         }
 
-        if (scheme == UsbPartitionScheme.MBR) {
+        if (effectiveScheme == UsbPartitionScheme.MBR) {
             // Remove stale GPT metadata when converting an existing GPT drive to MBR.
             val zeroSector = ByteArray(blockSize)
-            writeAndVerify(storage, 1L, zeroSector)
-            writeAndVerify(storage, 2L, zeroSector)
-            writeAndVerify(storage, capacity.blockCount - 1L, zeroSector)
+            writeAndVerify(storage, 1L, zeroSector, blockSize)
+            writeAndVerify(storage, 2L, zeroSector, blockSize)
+            writeAndVerify(storage, capacity.blockCount - 1L, zeroSector, blockSize)
             val oldBackupEntriesLba = capacity.blockCount - 1L - layout.entrySectors.toLong()
             if (oldBackupEntriesLba > 0L) {
-                writeAndVerify(storage, oldBackupEntriesLba, ByteArray(layout.entrySectors * blockSize))
+                writeAndVerify(storage, oldBackupEntriesLba, ByteArray(layout.entrySectors * blockSize), blockSize)
             }
         }
 
-        val mbr = createMbr(blockSize, capacity.blockCount, layout, scheme)
-        writeAndVerify(storage, 0L, mbr)
+        val mbr = createMbr(blockSize, capacity.blockCount, layout, effectiveScheme, bootTarget)
+        writeAndVerify(storage, 0L, mbr, blockSize)
         storage.synchronizeCache()
         onProgress(totalWork, totalWork)
     }
@@ -237,9 +256,9 @@ internal object UsbFormatter {
         return done * blockSize.toLong()
     }
 
-    private fun writeAndVerify(storage: UsbMassStorage, lba: Long, expected: ByteArray) {
+    private fun writeAndVerify(storage: UsbMassStorage, lba: Long, expected: ByteArray, blockSize: Int) {
         storage.writeBlocks(lba, expected)
-        val actual = storage.readBlocks(lba, expected.size / storage.readCapacity().blockSize)
+        val actual = storage.readBlocks(lba, expected.size / blockSize)
         if (!expected.contentEquals(actual)) {
             throw IOException("USB format metadata verification failed at sector $lba.")
         }
@@ -249,7 +268,8 @@ internal object UsbFormatter {
         blockSize: Int,
         capacityBlocks: Long,
         layout: UsbFormatLayout,
-        scheme: UsbPartitionScheme
+        scheme: UsbPartitionScheme,
+        bootTarget: UsbBootTarget
     ): ByteArray {
         val sector = ByteArray(blockSize)
         val entry = 446
@@ -258,7 +278,8 @@ internal object UsbFormatter {
             putUInt32Le(sector, entry + 8, 1L)
             putUInt32Le(sector, entry + 12, min(capacityBlocks - 1L, MAX_FAT32_SECTORS))
         } else {
-            sector[entry] = 0
+            // Active flag is a firmware hint only; this formatter does not install BIOS boot code.
+            sector[entry] = if (bootTarget == UsbBootTarget.LEGACY_BIOS) 0x80.toByte() else 0
             writeChs(sector, entry + 1)
             sector[entry + 4] = 0x0C
             writeChs(sector, entry + 5)
@@ -279,10 +300,11 @@ internal object UsbFormatter {
     private fun createGptEntries(
         blockSize: Int,
         layout: UsbFormatLayout,
-        partitionGuid: UUID
+        partitionGuid: UUID,
+        bootTarget: UsbBootTarget
     ): ByteArray {
         val entries = ByteArray(layout.entrySectors * blockSize)
-        val typeGuid = uuidToGptBytes(UUID.fromString(GPT_BASIC_DATA_GUID))
+        val typeGuid = uuidToGptBytes(UUID.fromString(bootTarget.gptPartitionTypeGuid()))
         val uniqueGuid = uuidToGptBytes(partitionGuid)
         System.arraycopy(typeGuid, 0, entries, 0, 16)
         System.arraycopy(uniqueGuid, 0, entries, 16, 16)

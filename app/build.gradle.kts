@@ -11,8 +11,8 @@ android {
         applicationId = "com.kix.usbflasher"
         minSdk = 23
         targetSdk = 35
-        versionCode = 101
-        versionName = "1.1V"
+        versionCode = 102
+        versionName = "1.2V"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")

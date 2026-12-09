@@ -31,6 +31,38 @@ class UsbFormatterTest {
         assertEquals(64, UsbFormatter.calculateLayout(total, 512, UsbPartitionScheme.MBR, 32768).sectorsPerCluster)
     }
 
+    @Test
+    fun legacyBiosProfileAlwaysUsesMbr() {
+        assertEquals(
+            UsbPartitionScheme.MBR,
+            UsbBootTarget.LEGACY_BIOS.resolveScheme(UsbPartitionScheme.GPT)
+        )
+    }
+
+    @Test
+    fun uefiProfileAlwaysUsesGptAndEspPartitionType() {
+        assertEquals(
+            UsbPartitionScheme.GPT,
+            UsbBootTarget.UEFI.resolveScheme(UsbPartitionScheme.MBR)
+        )
+        assertEquals(
+            "C12A7328-F81F-11D2-BA4B-00A0C93EC93B",
+            UsbBootTarget.UEFI.gptPartitionTypeGuid()
+        )
+    }
+
+    @Test
+    fun dataOnlyProfileKeepsSelectedSchemeAndBasicDataType() {
+        assertEquals(
+            UsbPartitionScheme.GPT,
+            UsbBootTarget.DATA_ONLY.resolveScheme(UsbPartitionScheme.GPT)
+        )
+        assertEquals(
+            "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
+            UsbBootTarget.DATA_ONLY.gptPartitionTypeGuid()
+        )
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun rejectsUnsupportedLogicalSectorSize() {
         UsbFormatter.calculateLayout(64L * 1024L, 16384, UsbPartitionScheme.GPT)

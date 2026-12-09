@@ -46,6 +46,7 @@ class MainActivity : Activity() {
     private lateinit var operationSpinner: Spinner
     private lateinit var partitionOptionsCard: LinearLayout
     private lateinit var schemeSpinner: Spinner
+    private lateinit var firmwareSpinner: Spinner
     private lateinit var allocationSpinner: Spinner
     private lateinit var volumeLabelInput: EditText
     private lateinit var quickFormatCheck: CheckBox
@@ -191,8 +192,22 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         partitionOptionsCard.addView(sectionTitle("PARTITION TABLE"), matchWrap())
-        schemeSpinner = createSpinner(listOf("MBR — Legacy BIOS / broad compatibility", "GPT — modern UEFI systems"))
+        schemeSpinner = createSpinner(listOf("MBR", "GPT"))
         partitionOptionsCard.addView(schemeSpinner, matchWidth())
+        addSpace(partitionOptionsCard, 8)
+        partitionOptionsCard.addView(sectionTitle("FIRMWARE / BOOT LAYOUT"), matchWrap())
+        firmwareSpinner = createSpinner(listOf(
+            "Data only — MBR/GPT selectable",
+            "Legacy BIOS — MBR + active FAT32 partition",
+            "UEFI — GPT + EFI System Partition (FAT32)"
+        ))
+        firmwareSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                updateFirmwareUi()
+            }
+        }
+        partitionOptionsCard.addView(firmwareSpinner, matchWidth())
         addSpace(partitionOptionsCard, 8)
         partitionOptionsCard.addView(sectionTitle("FILE SYSTEM"), matchWrap())
         partitionOptionsCard.addView(createSpinner(listOf("FAT32")), matchWidth())
@@ -221,7 +236,7 @@ class MainActivity : Activity() {
         }
         partitionOptionsCard.addView(quickFormatCheck, matchWidth())
         val formatNote = TextView(this).apply {
-            text = "Format-only mode creates a FAT32 data partition. It does NOT copy the ISO or install a bootloader, so it does not make a bootable KIX OS USB."
+            text = "Legacy BIOS prepares MBR and marks the FAT32 partition active. UEFI prepares GPT with an EFI System Partition. Neither profile installs KIX OS bootloader files; use RAW ISO for an image that already contains them."
             textSize = 11f
             setTextColor(Color.rgb(255, 196, 112))
             setPadding(dp(10), dp(8), dp(10), dp(10))
@@ -411,6 +426,30 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun selectedBootTarget(): UsbBootTarget = when (firmwareSpinner.selectedItemPosition) {
+        1 -> UsbBootTarget.LEGACY_BIOS
+        2 -> UsbBootTarget.UEFI
+        else -> UsbBootTarget.DATA_ONLY
+    }
+
+    private fun selectedPartitionScheme(): UsbPartitionScheme =
+        if (schemeSpinner.selectedItemPosition == 1) UsbPartitionScheme.GPT else UsbPartitionScheme.MBR
+
+    private fun updateFirmwareUi() {
+        if (!::firmwareSpinner.isInitialized || !::schemeSpinner.isInitialized) return
+        when (selectedBootTarget()) {
+            UsbBootTarget.DATA_ONLY -> schemeSpinner.isEnabled = true
+            UsbBootTarget.LEGACY_BIOS -> {
+                schemeSpinner.setSelection(0)
+                schemeSpinner.isEnabled = false
+            }
+            UsbBootTarget.UEFI -> {
+                schemeSpinner.setSelection(1)
+                schemeSpinner.isEnabled = false
+            }
+        }
+    }
+
     private fun isFormatMode(): Boolean = ::operationSpinner.isInitialized &&
         operationSpinner.selectedItemPosition == 1
 
@@ -423,9 +462,15 @@ class MainActivity : Activity() {
 
         val product = device.productName?.takeIf { it.isNotBlank() } ?: "USB Mass Storage"
         val formatMode = isFormatMode()
-        val scheme = if (schemeSpinner.selectedItemPosition == 1) "GPT" else "MBR"
+        val bootTarget = selectedBootTarget()
+        val scheme = bootTarget.resolveScheme(selectedPartitionScheme())
+        val firmware = when (bootTarget) {
+            UsbBootTarget.DATA_ONLY -> "Data only"
+            UsbBootTarget.LEGACY_BIOS -> "Legacy BIOS (MBR active partition)"
+            UsbBootTarget.UEFI -> "UEFI (GPT + EFI System Partition)"
+        }
         val description = if (formatMode) {
-            "FORMAT ONLY\nPartition table: $scheme\nFile system: FAT32\nVolume label: " +
+            "FORMAT ONLY\nFirmware profile: $firmware\nPartition table: $scheme\nFile system: FAT32\nVolume label: " +
                 volumeLabelInput.text.toString().ifBlank { "KIXUSB" } +
                 "\nMode: " + if (quickFormatCheck.isChecked) "Quick format" else "Full zero format"
         } else {
@@ -573,7 +618,8 @@ class MainActivity : Activity() {
             return
         }
 
-        val scheme = if (schemeSpinner.selectedItemPosition == 1) UsbPartitionScheme.GPT else UsbPartitionScheme.MBR
+        val bootTarget = selectedBootTarget()
+        val scheme = selectedPartitionScheme()
         val clusterBytes = when (allocationSpinner.selectedItemPosition) {
             1 -> 4096
             2 -> 8192
@@ -603,7 +649,7 @@ class MainActivity : Activity() {
                             ". Preparing $scheme / FAT32…"
                     }
                     var lastShownPercent = -1
-                    UsbFormatter.format(storage, scheme, label, clusterBytes, quick) { completed, total ->
+                    UsbFormatter.format(storage, scheme, label, clusterBytes, quick, bootTarget) { completed, total ->
                         val percent = FlashPlanner.progressPercent(completed, total)
                         if (percent != lastShownPercent || completed >= total) {
                             lastShownPercent = percent
@@ -619,7 +665,12 @@ class MainActivity : Activity() {
                 postUi {
                     progressBar.progress = 100
                     progressLabel.text = "100%  •  Format verified"
-                    showStatus("USB formatted successfully as $scheme / FAT32. This is a data drive, not a bootable KIX OS installer.")
+                    val profileName = when (bootTarget) {
+                        UsbBootTarget.DATA_ONLY -> "data-only"
+                        UsbBootTarget.LEGACY_BIOS -> "Legacy BIOS layout"
+                        UsbBootTarget.UEFI -> "UEFI / EFI System Partition layout"
+                    }
+                    showStatus("USB formatted successfully: $profileName, $scheme / FAT32. No KIX OS bootloader was installed.")
                     Toast.makeText(this, "USB format completed.", Toast.LENGTH_LONG).show()
                 }
             } catch (error: Exception) {

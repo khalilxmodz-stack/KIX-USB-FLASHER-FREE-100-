@@ -1,56 +1,77 @@
-# KIX USB Flasher 1.0V
+# KIX USB Flasher 1.2V
 
-**KIX USB Flasher** is an Android utility for writing a prepared KIX OS disk image to a USB Mass Storage drive through USB OTG. Version **1.0V** focuses on safer USB handling, bounded memory use, and read-back verification.
+**KIX USB Flasher** is an Android USB-OTG utility for writing a prepared disk image to a USB Mass Storage drive, or preparing a FAT32 USB volume. Version **1.2V** adds explicit firmware-layout profiles and stronger FAT32 metadata verification.
 
 ## Features
 
-- Pick a local `.iso` file with Android's Storage Access Framework.
-- Detect supported USB Mass Storage interfaces and show the USB product name, VID, and PID.
-- Support common USB Mass Storage Bulk-Only Transport (BOT) block command sets: SCSI transparent, RBC, UFI, and SFF-8070i.
-- Read device capacity with READ CAPACITY(10), with READ CAPACITY(16) support for large devices when the drive exposes the standard SCSI command set.
-- Use READ(10)/WRITE(10), or READ(16)/WRITE(16) for capacities that require 64-bit logical block addresses.
-- Write in fixed 16 KiB chunks, then read every chunk back and compare it with the source.
-- Reuse fixed-size transfer buffers to keep working memory bounded while flashing large ISO files.
-- Detect USB attach/detach events and stop with a clear error when the selected drive disconnects.
-- Perform BOT reset and endpoint-halt recovery after USB transport failures. A failed write is never automatically replayed because its completion state may be unknown.
-- Build for ARMv7 (32-bit) and ARM64.
-- No network permission and no root requirement.
+- Select local ISO images through Android's Storage Access Framework.
+- Detect supported USB Mass Storage BOT interfaces and show product name, VID, and PID.
+- Support common BOT block-storage subclasses: SCSI transparent, RBC, UFI, and SFF-8070i.
+- Read standard and extended SCSI capacity information.
+- Write ISO images in bounded 16 KiB chunks and read each chunk back for verification.
+- Create MBR or GPT partition tables and a FAT32 volume in Format USB mode.
+- Select a profile: Data only, Legacy BIOS, or UEFI.
+- Choose automatic or explicit 4/8/16/32 KiB FAT32 allocation units.
+- Set a volume label and choose quick or full zero formatting.
+- Write and read back key FAT32, MBR, and GPT metadata.
+- Detect USB disconnects and stop safely without automatically replaying uncertain writes.
+- Reuse fixed transfer buffers to keep working memory bounded.
+- Build for ARMv7 (32-bit) and ARM64; no root or network permission is required.
 
 ## Operation modes
 
 ### Raw ISO image (default)
 
-Writes the selected ISO byte-for-byte from LBA 0 and verifies every written chunk. The partition table and file systems inside the ISO are preserved. MBR/GPT/FAT32 selections do not apply in this mode because replacing the image's own structures could make it unbootable.
+Writes the selected ISO byte-for-byte from LBA 0 and verifies the written data. The ISO itself determines its partition table, filesystem, and supported boot paths. The application does not rewrite the ISO's internal MBR/GPT or filesystem settings in this mode.
+
+Use this mode when the image already contains the bootloader and disk structures needed by the target computer. A firmware selection in Format USB mode cannot add Legacy BIOS or UEFI support to an ISO that does not already contain it.
 
 ### Format USB
 
-Creates one partition using either **MBR** or **GPT**, then formats it as **FAT32**. You can select an automatic or explicit 4/8/16/32 KiB allocation unit, set a volume label, and choose quick or full zero formatting. GPT includes primary and backup headers and partition-entry arrays; MBR uses a single FAT32 LBA partition.
+Creates a regular FAT32 volume. Choose one firmware-layout profile:
 
-Format-only mode does not copy the ISO, extract its files, or install a bootloader. It creates a regular FAT32 data drive and must not be treated as a bootable KIX OS installer. FAT32 has a per-file size limit of 4 GiB. NTFS and exFAT are not offered because they are not implemented in this version.
+| Profile | Partition layout created | Limitation |
+|---|---|---|
+| Data only | MBR or GPT, as selected | General-purpose FAT32 data volume; no bootloader |
+| Legacy BIOS | MBR + FAT32 partition marked active | No MBR bootstrap code or OS bootloader is installed |
+| UEFI | GPT + EFI System Partition type + FAT32 | No `\\EFI\\BOOT\\BOOTX64.EFI` or KIX EFI boot files are copied |
 
-Quick format rebuilds the partition and FAT metadata but does not overwrite every old data sector. Full format writes zeroes through the whole new data partition and can take a long time. Both modes erase existing partition information and can destroy all existing files.
+**Legacy BIOS** automatically selects MBR and sets the partition's active flag. That flag is only a partition-table hint; it is not executable boot code.
 
-## Important boot-image requirement
+**UEFI** automatically selects GPT, writes the protective MBR, primary and backup GPT headers and partition-entry arrays, and marks the FAT32 partition with the standard EFI System Partition type GUID. It does **not** install an EFI application or create the removable-media boot file path. The formatted drive therefore still needs compatible EFI bootloader files before it can boot.
 
-Raw flashing copies the ISO byte-for-byte to the beginning of the USB drive. It does **not** convert an ordinary optical ISO into a bootable USB layout. The selected KIX OS image must already contain the required disk/USB boot structures and a bootloader compatible with the target PC (for example, an image with an MBR boot path for Legacy BIOS). The app does not create or repair boot sectors.
+Data only mode leaves MBR/GPT selectable. Legacy BIOS and UEFI lock the partition-table selector to their matching layout.
+
+FAT32 has a per-file size limit of 4 GiB. NTFS and exFAT are not offered because they are not implemented in this version.
+
+### Quick and full format
+
+Quick format rebuilds the partition table, FAT metadata, and root directory but does not overwrite every old data sector. Full format writes zeroes through the complete data partition and can take a long time. Both formats erase existing partition information and can destroy files.
+
+## Boot-image requirement
+
+Raw ISO flashing is the recommended mode for a bootable operating-system image. It writes only what is already in the image. Check that the ISO contains a bootloader compatible with the target firmware:
+
+- Legacy BIOS needs suitable BIOS boot code and bootable operating-system structures.
+- UEFI needs a compatible EFI boot application; removable x86-64 media commonly uses `\\EFI\\BOOT\\BOOTX64.EFI`.
+
+The application does not synthesize, repair, or install KIX OS bootloader code.
 
 ## Data-loss warning
 
-**The selected USB drive is overwritten. Existing files and partitions can be destroyed.** Confirm the device name and capacity before starting. Use a drive that you can erase, keep the phone powered, and do not unplug the OTG adapter during flashing. If USB disconnects or verification fails, treat the target drive as incomplete and restart the flash from the beginning after reconnecting it.
+**The selected USB drive can be completely erased.** Confirm the device name and capacity before starting. Use a drive that contains no important files, keep the phone powered, and do not unplug the OTG adapter during writing or formatting. If USB disconnects or metadata verification fails, treat the target as incomplete and restart the operation from the beginning after reconnecting it.
 
-## USB compatibility
+## USB compatibility and known limits
 
-This version uses the standard USB Mass Storage **Bulk-Only Transport (BOT)** protocol. It recognizes common block-storage subclasses using BOT. Devices that expose only UAS (protocol 0x62), CBI, proprietary vendor protocols, unsupported multi-LUN layouts, or non-standard command behavior may not work. A USB-C/OTG adapter, cable, or hub must also provide stable power and data connectivity. Android device manufacturers can impose additional USB-host limitations.
+This version uses USB Mass Storage **Bulk-Only Transport (BOT)**. Devices that expose only UAS (protocol 0x62), CBI, proprietary vendor protocols, unsupported multi-LUN layouts, or non-standard SCSI behavior may not work. OTG adapters, hubs, cables, and phone USB-host power limits can affect compatibility.
 
-Compatibility is not guaranteed for every flash drive, external HDD/SSD, card reader, hub, or phone. Real-device testing is still required for each hardware combination.
+FAT32 formatting supports 512, 1024, 2048, and 4096-byte logical sectors. Other sector sizes are rejected before the new layout is written. FAT32 cluster counts are validated before formatting. MBR formatting is limited by its 32-bit partition fields; use GPT for larger-capacity drives.
 
-## Stability and memory checks
+Compatibility is not guaranteed for every flash drive, external HDD/SSD, card reader, hub, or Android phone. Real-device testing is still required for each hardware combination.
 
-The writer keeps its two main transfer buffers at 16 KiB each and limits UI progress updates to percentage changes instead of posting an update for every block. Local unit tests cover sector-size limits, chunk sizing, final partial sectors, capacity checks, large-file arithmetic, and progress calculations.
+## Tests and build
 
-These tests validate transfer planning; they are **not** a substitute for testing a real USB drive, OTG adapter, and Android phone. No claim of universal hardware compatibility is made.
-
-## Build
+Unit tests cover transfer sizing, image-capacity checks, MBR/GPT layout calculations, FAT32 allocation-unit constraints, and firmware-profile mapping. These tests do not replace tests on actual USB hardware.
 
 Requirements: JDK 17, Android SDK 35, NDK 27.0.12077973, CMake 3.22.1, and Gradle 8.9.
 
@@ -60,7 +81,7 @@ Run:
 gradle --no-daemon :app:testDebugUnitTest :app:assembleDebug
 ```
 
-GitHub Actions runs the unit tests, builds the debug APK, and uploads the artifact `kix-usb-flasher-v1.0V`. The APK includes `armeabi-v7a` and `arm64-v8a` native libraries.
+GitHub Actions runs unit tests, builds the debug APK, and uploads artifact `kix-usb-flasher-v1.2V`. The APK includes `armeabi-v7a` and `arm64-v8a` native libraries.
 
 ## Project credit
 

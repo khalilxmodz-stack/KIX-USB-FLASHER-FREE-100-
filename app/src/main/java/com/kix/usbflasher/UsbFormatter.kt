@@ -140,7 +140,7 @@ internal object UsbFormatter {
         quickFormat: Boolean,
         bootTarget: UsbBootTarget,
         onProgress: (Long, Long) -> Unit
-    ) {
+    ): Boolean {
         val capacity = storage.readCapacity()
         val effectiveScheme = bootTarget.resolveScheme(scheme)
         val layout = try {
@@ -161,15 +161,15 @@ internal object UsbFormatter {
             val fat1 = layout.partitionStart + RESERVED_SECTORS
             val fat2 = fat1 + layout.fatSectors
             completed += zeroRange(storage, fat1, layout.fatSectors, blockSize)
-            onProgress(completed, totalWork)
+            reportDataProgress(completed, totalWork, onProgress)
             completed += zeroRange(storage, fat2, layout.fatSectors, blockSize)
-            onProgress(completed, totalWork)
+            reportDataProgress(completed, totalWork, onProgress)
             val dataStart = fat2 + layout.fatSectors
             completed += zeroRange(storage, dataStart, layout.sectorsPerCluster.toLong(), blockSize)
-            onProgress(completed, totalWork)
+            reportDataProgress(completed, totalWork, onProgress)
         } else {
             completed = zeroRange(storage, layout.partitionStart, layout.partitionBlocks, blockSize)
-            onProgress(completed, totalWork)
+            reportDataProgress(completed, totalWork, onProgress)
         }
 
         val serial = SecureRandom().nextInt().toLong() and 0xFFFFFFFFL
@@ -232,8 +232,20 @@ internal object UsbFormatter {
 
         val mbr = createMbr(blockSize, capacity.blockCount, layout, effectiveScheme, bootTarget)
         writeAndVerify(storage, 0L, mbr, blockSize)
-        storage.synchronizeCache()
+        val cacheSyncSupported = storage.synchronizeCache()
         onProgress(totalWork, totalWork)
+        return cacheSyncSupported
+    }
+
+    private fun reportDataProgress(
+        completed: Long,
+        totalWork: Long,
+        onProgress: (Long, Long) -> Unit
+    ) {
+        // Keep the UI below 100% until metadata verification and cache finalization finish.
+        val reserved = maxOf(1L, totalWork / 100L)
+        val dataPhaseLimit = (totalWork - reserved).coerceAtLeast(0L)
+        onProgress(min(completed, dataPhaseLimit), totalWork)
     }
 
     private fun zeroRange(

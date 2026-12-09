@@ -367,6 +367,14 @@ class MainActivity : Activity() {
                     ?: throw IOException("Android could not open the selected ISO.")
                 input.use { stream ->
                     UsbMassStorage.open(usbManager, device).use { storage ->
+                        val capacity = storage.readCapacity()
+                        val capacityBytes = capacity.blockCount * capacity.blockSize.toLong()
+                        if (size > capacityBytes) {
+                            throw IOException("The selected USB drive is too small. Capacity: " + formatBytes(capacityBytes))
+                        }
+                        runOnUiThread {
+                            statusLabel.text = "USB capacity: " + formatBytes(capacityBytes) + ". Starting flash…"
+                        }
                         storage.flash(stream, size) { completed, total ->
                             val percent = if (total == 0L) 0 else ((completed * 100L) / total).toInt()
                             runOnUiThread {

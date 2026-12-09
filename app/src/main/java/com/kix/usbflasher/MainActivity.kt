@@ -563,7 +563,7 @@ class MainActivity : Activity() {
                             statusLabel.text = "USB capacity: " + formatBytes(capacityBytes) + ". Starting flash…"
                         }
                         var lastShownPercent = -1
-                        storage.flash(stream, size) { completed, total ->
+                        val cacheSyncSupported = storage.flash(stream, size) { completed, total ->
                             val percent = FlashPlanner.progressPercent(completed, total)
                             // Limit UI work to at most one update per percentage point.
                             // This prevents hundreds of thousands of queued UI callbacks on large images.

@@ -19,6 +19,7 @@ import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.LinearLayout
@@ -354,6 +355,7 @@ class MainActivity : Activity() {
         val size = selectedIsoSize
         if (flashing) return
         flashing = true
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         flashButton.isEnabled = false
         progressBar.progress = 0
         progressLabel.text = "0%"
@@ -389,8 +391,8 @@ class MainActivity : Activity() {
             } finally {
                 runOnUiThread {
                     flashing = false
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     flashButton.isEnabled = true
-                    refreshDevices()
                 }
             }
         }

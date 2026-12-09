@@ -287,10 +287,3 @@ class UsbMassStorage private constructor(
     }
 }
 
-internal object NativeVerifier {
-    init {
-        System.loadLibrary("kixverify")
-    }
-
-    external fun sameBytes(first: ByteArray, second: ByteArray): Boolean
-}

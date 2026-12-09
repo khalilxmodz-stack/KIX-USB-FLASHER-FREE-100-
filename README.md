@@ -1,6 +1,6 @@
-# KIX USB Flasher 1.2V
+# KIX USB Flasher 1.2.1V
 
-**KIX USB Flasher** is an Android USB-OTG utility for writing a prepared disk image to a USB Mass Storage drive, or preparing a FAT32 USB volume. Version **1.2V** adds explicit firmware-layout profiles and stronger FAT32 metadata verification.
+**KIX USB Flasher** is an Android USB-OTG utility for writing a prepared disk image to a USB Mass Storage drive, or preparing a FAT32 USB volume. Version **1.2.1V** improves compatibility with USB drives that reject the optional SCSI cache-synchronization command, while preserving strict handling of real storage errors.
 
 ## Features
 
@@ -14,6 +14,8 @@
 - Choose automatic or explicit 4/8/16/32 KiB FAT32 allocation units.
 - Set a volume label and choose quick or full zero formatting.
 - Write and read back key FAT32, MBR, and GPT metadata.
+- Use SCSI REQUEST SENSE to identify unsupported cache synchronization; only confirmed unsupported-command/unsupported-field responses are tolerated.
+- Keep format progress below 100% until metadata verification and finalization complete.
 - Detect USB disconnects and stop safely without automatically replaying uncertain writes.
 - Reuse fixed transfer buffers to keep working memory bounded.
 - Build for ARMv7 (32-bit) and ARM64; no root or network permission is required.
@@ -66,6 +68,8 @@ The application does not synthesize, repair, or install KIX OS bootloader code.
 This version uses USB Mass Storage **Bulk-Only Transport (BOT)**. Devices that expose only UAS (protocol 0x62), CBI, proprietary vendor protocols, unsupported multi-LUN layouts, or non-standard SCSI behavior may not work. OTG adapters, hubs, cables, and phone USB-host power limits can affect compatibility.
 
 FAT32 formatting supports 512, 1024, 2048, and 4096-byte logical sectors. Other sector sizes are rejected before the new layout is written. FAT32 cluster counts are validated before formatting. MBR formatting is limited by its 32-bit partition fields; use GPT for larger-capacity drives.
+
+Some USB controllers reject the optional `SYNCHRONIZE CACHE (10)` command. The app now requests SCSI sense data and treats only an explicit unsupported-command or unsupported-field response as a compatibility limitation; other cache-flush errors remain failures. Format completion is shown only after metadata read-back verification and this finalization step.
 
 Compatibility is not guaranteed for every flash drive, external HDD/SSD, card reader, hub, or Android phone. Real-device testing is still required for each hardware combination.
 

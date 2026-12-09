@@ -5,7 +5,7 @@ extern "C"
 JNIEXPORT jboolean JNICALL
 Java_com_kix_usbflasher_NativeVerifier_sameBytes(
         JNIEnv* env,
-        jobject,
+        jclass,
         jbyteArray first,
         jbyteArray second) {
     if (first == nullptr || second == nullptr) {

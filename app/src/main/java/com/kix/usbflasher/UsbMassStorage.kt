@@ -71,7 +71,7 @@ class UsbMassStorage private constructor(
         execute(byteArrayOf(0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     }
 
-    private fun readCapacity(): Capacity {
+    fun readCapacity(): Capacity {
         val response = execute(byteArrayOf(0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0), dataInLength = 8)
             ?: throw IOException("USB drive did not return its capacity.")
         if (response.size != 8) throw IOException("Invalid READ CAPACITY response.")

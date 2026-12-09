@@ -49,23 +49,44 @@ class MainActivity : Activity() {
     private var selectedIsoName = ""
     private var selectedIsoSize = 0L
     private var receiverRegistered = false
-    private var flashing = false
+    @Volatile private var flashing = false
+    @Volatile private var flashingDeviceName: String? = null
+    @Volatile private var activeDeviceDetached = false
+
+    private fun usbDeviceFromIntent(intent: Intent): UsbDevice? {
+        return if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
+    }
 
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != ACTION_USB_PERMISSION) return
-            val device = if (Build.VERSION.SDK_INT >= 33) {
-                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-            }
-            val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-            if (granted && device != null && device == pendingDevice) {
-                startFlash(device)
-            } else {
-                pendingDevice = null
-                showStatus("USB permission was not granted.")
+            val event = intent ?: return
+            when (event.action) {
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val detached = usbDeviceFromIntent(event)
+                    if (detached != null && detached.deviceName == flashingDeviceName) {
+                        activeDeviceDetached = true
+                        showStatus("USB disconnected during flashing. The operation has been stopped; do not boot from this incomplete drive.")
+                    }
+                    if (!flashing) refreshDevices()
+                }
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                    if (!flashing) refreshDevices()
+                }
+                ACTION_USB_PERMISSION -> {
+                    val device = usbDeviceFromIntent(event)
+                    val granted = event.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
+                    if (granted && device != null && device == pendingDevice) {
+                        startFlash(device)
+                    } else {
+                        pendingDevice = null
+                        showStatus("USB permission was not granted.")
+                    }
+                }
             }
         }
     }
@@ -212,7 +233,11 @@ class MainActivity : Activity() {
     }
 
     private fun registerUsbPermissionReceiver() {
-        val filter = IntentFilter(ACTION_USB_PERMISSION)
+        val filter = IntentFilter().apply {
+            addAction(ACTION_USB_PERMISSION)
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        }
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(permissionReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
         } else {
@@ -354,7 +379,15 @@ class MainActivity : Activity() {
         val uri = selectedIsoUri ?: return
         val size = selectedIsoSize
         if (flashing) return
+        if (usbManager.deviceList[device.deviceName] == null) {
+            pendingDevice = null
+            showStatus("The selected USB device is no longer connected. Reconnect it and refresh the device list.")
+            refreshDevices()
+            return
+        }
         flashing = true
+        flashingDeviceName = device.deviceName
+        activeDeviceDetached = false
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         flashButton.isEnabled = false
         progressBar.progress = 0
@@ -375,34 +408,57 @@ class MainActivity : Activity() {
                         runOnUiThread {
                             statusLabel.text = "USB capacity: " + formatBytes(capacityBytes) + ". Starting flash…"
                         }
+                        var lastShownPercent = -1
                         storage.flash(stream, size) { completed, total ->
-                            val percent = if (total == 0L) 0 else ((completed * 100L) / total).toInt()
-                            runOnUiThread {
-                                progressBar.progress = percent.coerceIn(0, 100)
-                                progressLabel.text = percent.toString() + "%  •  " +
-                                    formatBytes(completed) + " / " + formatBytes(total)
-                                statusLabel.text = "Writing and verifying USB data…"
+                            val percent = FlashPlanner.progressPercent(completed, total)
+                            // Limit UI work to at most one update per percentage point.
+                            // This prevents hundreds of thousands of queued UI callbacks on large images.
+                            if (percent != lastShownPercent || completed >= total) {
+                                lastShownPercent = percent
+                                postUi {
+                                    progressBar.progress = percent
+                                    progressLabel.text = percent.toString() + "%  •  " +
+                                        formatBytes(completed) + " / " + formatBytes(total)
+                                    statusLabel.text = "Writing and verifying USB data…"
+                                }
                             }
                         }
                     }
                 }
-                runOnUiThread {
+                postUi {
                     progressBar.progress = 100
                     progressLabel.text = "100%  •  Verification complete"
                     showStatus("KIX OS image written and read-back verification passed. Safely eject the USB drive.")
                     Toast.makeText(this, "USB flash completed.", Toast.LENGTH_LONG).show()
                 }
             } catch (error: Exception) {
-                runOnUiThread {
-                    showStatus("Flash failed: " + (error.message ?: error.javaClass.simpleName))
+                val disconnected = activeDeviceDetached ||
+                    usbManager.deviceList[device.deviceName] == null
+                postUi {
+                    showStatus(
+                        if (disconnected) {
+                            "USB disconnected. Flashing stopped and the target may be incomplete. Reconnect it and restart from the beginning."
+                        } else {
+                            "Flash failed: " + (error.message ?: error.javaClass.simpleName)
+                        }
+                    )
                 }
             } finally {
-                runOnUiThread {
+                postUi {
                     flashing = false
+                    flashingDeviceName = null
+                    activeDeviceDetached = false
                     window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     flashButton.isEnabled = true
                 }
             }
+        }
+    }
+
+    private fun postUi(action: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) action()
         }
     }
 
@@ -479,7 +535,7 @@ class MainActivity : Activity() {
             } catch (_: Exception) {
             }
         }
-        worker.shutdown()
+        worker.shutdownNow()
         super.onDestroy()
     }
 

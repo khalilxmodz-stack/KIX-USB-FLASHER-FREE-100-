@@ -31,12 +31,15 @@ jobs:
         with:
           gradle-version: "8.9"
 
+      - name: Run stability and memory-planning unit tests
+        run: gradle --no-daemon :app:testDebugUnitTest
+
       - name: Build debug APK
         run: gradle --no-daemon :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: kix-usb-flasher-debug
+          name: kix-usb-flasher-v1.0V
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error

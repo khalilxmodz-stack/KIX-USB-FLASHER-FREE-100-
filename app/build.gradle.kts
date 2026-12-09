@@ -11,8 +11,8 @@ android {
         applicationId = "com.kix.usbflasher"
         minSdk = 23
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 100
+        versionName = "1.0V"
 
         ndk {
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
@@ -41,9 +41,20 @@ android {
         }
     }
 
+    testOptions {
+        unitTests {
+            isReturnDefaultValues = true
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
         }
     }
+}
+
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

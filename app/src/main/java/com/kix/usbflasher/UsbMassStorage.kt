@@ -9,54 +9,82 @@ import android.hardware.usb.UsbManager
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
+import java.util.Arrays
 import kotlin.math.min
 
+/**
+ * USB Mass Storage Bulk-Only Transport (BOT) writer.
+ *
+ * Supports common block-storage command sets over BOT. UAS (protocol 0x62),
+ * CBI transport, hubs that do not expose a standard mass-storage interface,
+ * and vendor-specific transports are intentionally not treated as BOT.
+ */
 class UsbMassStorage private constructor(
+    private val manager: UsbManager,
+    private val device: UsbDevice,
     private val connection: UsbDeviceConnection,
     private val usbInterface: UsbInterface,
     private val bulkIn: UsbEndpoint,
-    private val bulkOut: UsbEndpoint
+    private val bulkOut: UsbEndpoint,
+    private val wireCdbLength: Int
 ) : Closeable {
 
     data class Capacity(val blockCount: Long, val blockSize: Int)
 
-    private var nextTag = 1
+    private var nextTag = 1L
+    private var use16ByteCommands = false
+
+    private fun ensureConnected() {
+        if (manager.deviceList[device.deviceName] == null) {
+            throw IOException("USB device disconnected during flashing.")
+        }
+    }
 
     fun flash(input: InputStream, imageSize: Long, onProgress: (Long, Long) -> Unit) {
-        if (imageSize <= 0L) throw IOException("The ISO image is empty.")
         val capacity = readCapacity()
-        if (capacity.blockSize <= 0 || capacity.blockSize > MAX_TRANSFER_BYTES) {
-            throw IOException("Unsupported USB sector size: " + capacity.blockSize + " bytes.")
+        val blocksNeeded = try {
+            FlashPlanner.blocksNeeded(imageSize, capacity.blockSize, capacity.blockCount)
+        } catch (error: IllegalArgumentException) {
+            throw IOException(error.message ?: "The ISO does not fit on this USB drive.", error)
         }
 
-        val blocksNeeded = (imageSize + capacity.blockSize - 1L) / capacity.blockSize
-        if (blocksNeeded > capacity.blockCount) {
-            throw IOException("The USB drive is too small for this ISO image.")
+        val maxBlocksPerTransfer = try {
+            FlashPlanner.maxBlocksPerTransfer(capacity.blockSize)
+        } catch (error: IllegalArgumentException) {
+            throw IOException(error.message ?: "Unsupported USB sector size.", error)
         }
 
-        val maxBlocksPerTransfer = min(
-            MAX_TRANSFER_BYTES / capacity.blockSize,
-            MAX_SCSI_BLOCKS_PER_COMMAND
-        )
-        if (maxBlocksPerTransfer < 1) {
-            throw IOException("The USB drive sector size is not supported.")
-        }
+        // Two reusable 16 KiB buffers keep live transfer memory bounded and avoid
+        // allocating fresh arrays for every chunk of a multi-gigabyte ISO.
+        val expected = ByteArray(FlashPlanner.MAX_TRANSFER_BYTES)
+        val actual = ByteArray(FlashPlanner.MAX_TRANSFER_BYTES)
 
         var currentLba = 0L
         var sourceBytesWritten = 0L
-        while (currentLba < blocksNeeded) {
-            val blockCount = min(maxBlocksPerTransfer.toLong(), blocksNeeded - currentLba).toInt()
-            val transferSize = blockCount * capacity.blockSize
-            val expected = ByteArray(transferSize)
-            val validBytes = min(imageSize - sourceBytesWritten, transferSize.toLong()).toInt()
-            readFully(input, expected, validBytes)
 
-            execute(write10(currentLba, blockCount), dataOut = expected)
-            val actual = execute(read10(currentLba, blockCount), dataInLength = transferSize)
-                ?: throw IOException("USB read-back returned no data.")
+        while (currentLba < blocksNeeded) {
+            ensureConnected()
+
+            val blockCount = min(maxBlocksPerTransfer.toLong(), blocksNeeded - currentLba).toInt()
+            val transferSize = FlashPlanner.transferSize(blockCount, capacity.blockSize)
+            val validBytes = min(imageSize - sourceBytesWritten, transferSize.toLong()).toInt()
+
+            readFully(input, expected, validBytes)
+            Arrays.fill(expected, validBytes, expected.size, 0.toByte())
+            Arrays.fill(actual, 0.toByte())
+
+            execute(writeCommand(currentLba, blockCount), dataOut = expected, dataOutLength = transferSize)
+            execute(
+                readCommand(currentLba, blockCount),
+                dataIn = actual,
+                dataInLength = transferSize
+            )
 
             if (!NativeVerifier.sameBytes(expected, actual)) {
-                throw IOException("Verification failed near USB block " + currentLba + ". The drive may be unreliable.")
+                throw IOException(
+                    "Read-back verification failed near USB block $currentLba. " +
+                        "The drive may be faulty or unstable."
+                )
             }
 
             sourceBytesWritten += validBytes.toLong()
@@ -68,19 +96,43 @@ class UsbMassStorage private constructor(
             throw IOException("The ISO file changed while it was being flashed.")
         }
 
+        ensureConnected()
         execute(byteArrayOf(0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     }
 
     fun readCapacity(): Capacity {
-        val response = execute(byteArrayOf(0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0), dataInLength = 8)
-            ?: throw IOException("USB drive did not return its capacity.")
-        if (response.size != 8) throw IOException("Invalid READ CAPACITY response.")
+        ensureConnected()
+        val response = execute(
+            byteArrayOf(0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            dataIn = ByteArray(8),
+            dataInLength = 8
+        ) ?: throw IOException("USB drive did not return its capacity.")
 
-        val lastLba = readUInt32BigEndian(response, 0)
+        if (response.size < 8) throw IOException("Invalid READ CAPACITY response.")
+
+        val lastLba32 = readUInt32BigEndian(response, 0)
         val blockSize = readUInt32BigEndian(response, 4)
-        if (lastLba == 0xFFFFFFFFL) {
-            throw IOException("This very large USB device needs READ CAPACITY(16), not supported yet.")
+        val lastLba: Long
+
+        if (lastLba32 == 0xFFFFFFFFL) {
+            if (wireCdbLength < 16) {
+                throw IOException("This USB device reports a capacity that requires 16-byte SCSI commands.")
+            }
+            val capacity16 = execute(
+                readCapacity16Command(),
+                dataIn = ByteArray(32),
+                dataInLength = 32
+            ) ?: throw IOException("USB drive did not return its extended capacity.")
+            lastLba = readUInt64BigEndian(capacity16, 0)
+            if (lastLba < 0L || lastLba == Long.MAX_VALUE) {
+                throw IOException("USB drive capacity is too large for this Android device.")
+            }
+            use16ByteCommands = true
+        } else {
+            lastLba = lastLba32
+            use16ByteCommands = false
         }
+
         if (blockSize <= 0L || blockSize > Int.MAX_VALUE) {
             throw IOException("USB drive reported an invalid sector size.")
         }
@@ -89,56 +141,100 @@ class UsbMassStorage private constructor(
 
     private fun execute(
         cdb: ByteArray,
-        dataInLength: Int = 0,
-        dataOut: ByteArray? = null
+        dataIn: ByteArray? = null,
+        dataInLength: Int = dataIn?.size ?: 0,
+        dataOut: ByteArray? = null,
+        dataOutLength: Int = dataOut?.size ?: 0
     ): ByteArray? {
-        if (cdb.isEmpty() || cdb.size > 16) throw IOException("Invalid SCSI command.")
-        if (dataInLength < 0 || dataInLength > MAX_TRANSFER_BYTES) {
+        if (cdb.isEmpty() || cdb.size > wireCdbLength || cdb.size > 16) {
+            throw IOException("This USB device does not support the required SCSI command length.")
+        }
+        if (dataInLength < 0 || dataInLength > FlashPlanner.MAX_TRANSFER_BYTES ||
+            dataOutLength < 0 || dataOutLength > FlashPlanner.MAX_TRANSFER_BYTES
+        ) {
             throw IOException("USB transfer is larger than the safe transfer limit.")
         }
-        if (dataOut != null && dataOut.size > MAX_TRANSFER_BYTES) {
-            throw IOException("USB transfer is larger than the safe transfer limit.")
+        if (dataInLength > 0 && (dataIn == null || dataIn.size < dataInLength)) {
+            throw IOException("USB read buffer is too small.")
         }
-        if (dataInLength > 0 && dataOut != null) {
+        if (dataOutLength > 0 && (dataOut == null || dataOut.size < dataOutLength)) {
+            throw IOException("USB write buffer is too small.")
+        }
+        if (dataInLength > 0 && dataOutLength > 0) {
             throw IOException("A USB command cannot read and write data at the same time.")
         }
 
-        val transferLength = if (dataOut != null) dataOut.size else dataInLength
-        val tag = nextTag++
+        ensureConnected()
+        val transferLength = if (dataOutLength > 0) dataOutLength else dataInLength
+        val tag = nextTag
+        nextTag = if (nextTag >= 0x7FFFFFFEL) 1L else nextTag + 1L
+
         val cbw = ByteArray(31)
         putUInt32LittleEndian(cbw, 0, CBW_SIGNATURE)
-        putUInt32LittleEndian(cbw, 4, tag.toLong())
+        putUInt32LittleEndian(cbw, 4, tag)
         putUInt32LittleEndian(cbw, 8, transferLength.toLong())
-        cbw[12] = if (dataInLength > 0) 0x80.toByte() else 0
-        cbw[13] = 0
-        cbw[14] = cdb.size.toByte()
+        cbw[12] = when {
+            dataInLength > 0 -> 0x80.toByte()
+            else -> 0
+        }
+        cbw[13] = 0 // LUN 0; multi-LUN selection is not exposed in this release.
+        cbw[14] = if (wireCdbLength == 12) 12 else cdb.size.toByte()
         System.arraycopy(cdb, 0, cbw, 15, cdb.size)
-        transferOut(cbw)
+        transferOut(cbw, cbw.size, "command block")
 
-        var inputData: ByteArray? = null
-        if (dataOut != null) {
-            transferOut(dataOut)
+        if (dataOutLength > 0) {
+            transferOut(dataOut!!, dataOutLength, "write data")
         } else if (dataInLength > 0) {
-            inputData = ByteArray(dataInLength)
-            transferIn(inputData)
+            transferIn(dataIn!!, dataInLength, "read data")
         }
 
         val csw = ByteArray(13)
-        transferIn(csw)
+        transferIn(csw, csw.size, "command status")
         if (readUInt32LittleEndian(csw, 0) != CSW_SIGNATURE) {
-            throw IOException("USB Mass Storage returned an invalid command status.")
+            recoverBot()
+            throw IOException("USB Mass Storage returned an invalid command status. Reconnect the drive and retry.")
         }
-        if (readUInt32LittleEndian(csw, 4) != tag.toLong()) {
-            throw IOException("USB Mass Storage command tag mismatch.")
+        if (readUInt32LittleEndian(csw, 4) != tag) {
+            recoverBot()
+            throw IOException("USB Mass Storage command tag mismatch. Reconnect the drive and retry.")
         }
-        if ((csw[12].toInt() and 0xFF) != 0) {
-            throw IOException("USB drive rejected a SCSI command (status " +
-                (csw[12].toInt() and 0xFF) + ").")
+
+        val residue = readUInt32LittleEndian(csw, 8)
+        val status = csw[12].toInt() and 0xFF
+        if (status == 2) {
+            recoverBot()
+            throw IOException("USB Mass Storage transport reported a phase error. The flash was stopped.")
         }
-        return inputData
+        if (status != 0) {
+            throw IOException("USB drive rejected a SCSI command (status $status).")
+        }
+        if (residue != 0L) {
+            throw IOException("USB drive completed a command with $residue bytes missing.")
+        }
+
+        return if (dataInLength > 0) dataIn else null
+    }
+
+    private fun readCapacity16Command(): ByteArray {
+        return ByteArray(16).apply {
+            this[0] = 0x9E.toByte()
+            this[1] = 0x10
+            putUInt32BigEndian(this, 10, 32L)
+        }
+    }
+
+    private fun writeCommand(lba: Long, blocks: Int): ByteArray {
+        return if (use16ByteCommands) write16(lba, blocks) else write10(lba, blocks)
+    }
+
+    private fun readCommand(lba: Long, blocks: Int): ByteArray {
+        return if (use16ByteCommands) read16(lba, blocks) else read10(lba, blocks)
     }
 
     private fun write10(lba: Long, blocks: Int): ByteArray {
+        if (lba < 0L || lba > 0xFFFFFFFFL) {
+            throw IOException("USB block address needs 16-byte SCSI commands.")
+        }
         val cdb = ByteArray(10)
         cdb[0] = 0x2A
         putUInt32BigEndian(cdb, 2, lba)
@@ -148,6 +244,9 @@ class UsbMassStorage private constructor(
     }
 
     private fun read10(lba: Long, blocks: Int): ByteArray {
+        if (lba < 0L || lba > 0xFFFFFFFFL) {
+            throw IOException("USB block address needs 16-byte SCSI commands.")
+        }
         val cdb = ByteArray(10)
         cdb[0] = 0x28
         putUInt32BigEndian(cdb, 2, lba)
@@ -156,17 +255,78 @@ class UsbMassStorage private constructor(
         return cdb
     }
 
-    private fun transferOut(data: ByteArray) {
-        val result = connection.bulkTransfer(bulkOut, data, data.size, IO_TIMEOUT_MS)
-        if (result != data.size) {
-            throw IOException("USB write transfer failed (" + result + " of " + data.size + " bytes).")
+    private fun write16(lba: Long, blocks: Int): ByteArray {
+        if (wireCdbLength < 16) throw IOException("USB device cannot use 16-byte write commands.")
+        val cdb = ByteArray(16)
+        cdb[0] = 0x8A.toByte()
+        putUInt64BigEndian(cdb, 2, lba)
+        putUInt32BigEndian(cdb, 10, blocks.toLong())
+        return cdb
+    }
+
+    private fun read16(lba: Long, blocks: Int): ByteArray {
+        if (wireCdbLength < 16) throw IOException("USB device cannot use 16-byte read commands.")
+        val cdb = ByteArray(16)
+        cdb[0] = 0x88.toByte()
+        putUInt64BigEndian(cdb, 2, lba)
+        putUInt32BigEndian(cdb, 10, blocks.toLong())
+        return cdb
+    }
+
+    private fun transferOut(data: ByteArray, length: Int, description: String) {
+        var offset = 0
+        while (offset < length) {
+            ensureConnected()
+            val count = connection.bulkTransfer(bulkOut, data, offset, length - offset, IO_TIMEOUT_MS)
+            if (count <= 0) {
+                val error = transferError(description, count)
+                recoverBot()
+                throw error
+            }
+            offset += count
         }
     }
 
-    private fun transferIn(data: ByteArray) {
-        val result = connection.bulkTransfer(bulkIn, data, data.size, IO_TIMEOUT_MS)
-        if (result != data.size) {
-            throw IOException("USB read transfer failed (" + result + " of " + data.size + " bytes).")
+    private fun transferIn(data: ByteArray, length: Int, description: String) {
+        var offset = 0
+        while (offset < length) {
+            ensureConnected()
+            val count = connection.bulkTransfer(bulkIn, data, offset, length - offset, IO_TIMEOUT_MS)
+            if (count <= 0) {
+                val error = transferError(description, count)
+                recoverBot()
+                throw error
+            }
+            offset += count
+        }
+    }
+
+    private fun transferError(description: String, result: Int): IOException {
+        return if (manager.deviceList[device.deviceName] == null) {
+            IOException("USB device disconnected during $description.")
+        } else {
+            IOException("USB $description transfer failed or timed out (result $result).")
+        }
+    }
+
+    /**
+     * BOT reset + endpoint halt clear. This is recovery only; a failed write is
+     * never automatically replayed because its completion state may be unknown.
+     */
+    private fun recoverBot() {
+        if (manager.deviceList[device.deviceName] == null) return
+        val empty = ByteArray(0)
+        try {
+            connection.controlTransfer(0x21, 0xFF, 0, usbInterface.id, empty, 0, RESET_TIMEOUT_MS)
+        } catch (_: Exception) {
+        }
+        try {
+            connection.controlTransfer(0x02, 0x01, 0, bulkIn.address, empty, 0, RESET_TIMEOUT_MS)
+        } catch (_: Exception) {
+        }
+        try {
+            connection.controlTransfer(0x02, 0x01, 0, bulkOut.address, empty, 0, RESET_TIMEOUT_MS)
+        } catch (_: Exception) {
         }
     }
 
@@ -194,63 +354,88 @@ class UsbMassStorage private constructor(
     }
 
     companion object {
-        private const val MAX_TRANSFER_BYTES = 16 * 1024
-        private const val MAX_SCSI_BLOCKS_PER_COMMAND = 0xFFFF
         private const val IO_TIMEOUT_MS = 30000
+        private const val RESET_TIMEOUT_MS = 1000
         private const val CBW_SIGNATURE = 0x43425355L
         private const val CSW_SIGNATURE = 0x53425355L
 
+        // Common BOT block-storage command sets. CBI and UAS need different
+        // transports and are deliberately excluded rather than misidentified.
+        private fun isBotBlockSubclass(subclass: Int): Boolean {
+            return subclass == 0x01 || // RBC
+                subclass == 0x04 || // UFI
+                subclass == 0x05 || // SFF-8070i
+                subclass == 0x06 // SCSI transparent
+        }
+
         fun hasSupportedInterface(device: UsbDevice): Boolean {
             for (i in 0 until device.interfaceCount) {
-                val usbInterface = device.getInterface(i)
-                if (usbInterface.interfaceClass == UsbConstants.USB_CLASS_MASS_STORAGE &&
-                    usbInterface.interfaceSubclass == 0x06 &&
-                    usbInterface.interfaceProtocol == 0x50
-                ) {
-                    val hasIn = (0 until usbInterface.endpointCount).any {
-                        val endpoint = usbInterface.getEndpoint(it)
-                        endpoint.type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
-                            endpoint.direction == UsbConstants.USB_DIR_IN
-                    }
-                    val hasOut = (0 until usbInterface.endpointCount).any {
-                        val endpoint = usbInterface.getEndpoint(it)
-                        endpoint.type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
-                            endpoint.direction == UsbConstants.USB_DIR_OUT
-                    }
-                    if (hasIn && hasOut) return true
+                val candidate = device.getInterface(i)
+                if (candidate.interfaceClass != UsbConstants.USB_CLASS_MASS_STORAGE ||
+                    !isBotBlockSubclass(candidate.interfaceSubclass) ||
+                    candidate.interfaceProtocol != 0x50
+                ) continue
+
+                val hasIn = (0 until candidate.endpointCount).any {
+                    val endpoint = candidate.getEndpoint(it)
+                    endpoint.type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
+                        endpoint.direction == UsbConstants.USB_DIR_IN
                 }
+                val hasOut = (0 until candidate.endpointCount).any {
+                    val endpoint = candidate.getEndpoint(it)
+                    endpoint.type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
+                        endpoint.direction == UsbConstants.USB_DIR_OUT
+                }
+                if (hasIn && hasOut) return true
             }
             return false
         }
 
         fun open(manager: UsbManager, device: UsbDevice): UsbMassStorage {
+            if (manager.deviceList[device.deviceName] == null) {
+                throw IOException("USB device is no longer connected.")
+            }
+
             val connection = manager.openDevice(device)
-                ?: throw IOException("Android could not open the USB device.")
+                ?: throw IOException("Android could not open the USB device. Check OTG power and USB permission.")
+
             try {
                 for (i in 0 until device.interfaceCount) {
-                    val usbInterface = device.getInterface(i)
-                    if (usbInterface.interfaceClass != UsbConstants.USB_CLASS_MASS_STORAGE ||
-                        usbInterface.interfaceSubclass != 0x06 ||
-                        usbInterface.interfaceProtocol != 0x50
+                    val candidate = device.getInterface(i)
+                    if (candidate.interfaceClass != UsbConstants.USB_CLASS_MASS_STORAGE ||
+                        !isBotBlockSubclass(candidate.interfaceSubclass) ||
+                        candidate.interfaceProtocol != 0x50
                     ) continue
 
                     var inEndpoint: UsbEndpoint? = null
                     var outEndpoint: UsbEndpoint? = null
-                    for (j in 0 until usbInterface.endpointCount) {
-                        val endpoint = usbInterface.getEndpoint(j)
+                    for (j in 0 until candidate.endpointCount) {
+                        val endpoint = candidate.getEndpoint(j)
                         if (endpoint.type != UsbConstants.USB_ENDPOINT_XFER_BULK) continue
-                        if (endpoint.direction == UsbConstants.USB_DIR_IN) inEndpoint = endpoint
-                        if (endpoint.direction == UsbConstants.USB_DIR_OUT) outEndpoint = endpoint
+                        if (endpoint.direction == UsbConstants.USB_DIR_IN && inEndpoint == null) inEndpoint = endpoint
+                        if (endpoint.direction == UsbConstants.USB_DIR_OUT && outEndpoint == null) outEndpoint = endpoint
                     }
 
                     if (inEndpoint != null && outEndpoint != null) {
-                        if (!connection.claimInterface(usbInterface, true)) {
-                            throw IOException("Could not claim the USB Mass Storage interface.")
-                        }
-                        return UsbMassStorage(connection, usbInterface, inEndpoint, outEndpoint)
+                        if (!connection.claimInterface(candidate, true)) continue
+                        val cdbLength = if (candidate.interfaceSubclass == 0x04 ||
+                            candidate.interfaceSubclass == 0x05
+                        ) 12 else 16
+                        return UsbMassStorage(
+                            manager,
+                            device,
+                            connection,
+                            candidate,
+                            inEndpoint,
+                            outEndpoint,
+                            cdbLength
+                        )
                     }
                 }
-                throw IOException("No supported USB Mass Storage BOT interface was found.")
+                throw IOException(
+                    "No supported USB Mass Storage BOT interface was found. " +
+                        "This drive may use UAS, CBI, or a vendor-specific protocol."
+                )
             } catch (error: Exception) {
                 connection.close()
                 throw error
@@ -262,6 +447,14 @@ class UsbMassStorage private constructor(
                 ((buffer[offset + 1].toLong() and 0xFF) shl 16) or
                 ((buffer[offset + 2].toLong() and 0xFF) shl 8) or
                 (buffer[offset + 3].toLong() and 0xFF)
+        }
+
+        private fun readUInt64BigEndian(buffer: ByteArray, offset: Int): Long {
+            var value = 0L
+            for (index in 0 until 8) {
+                value = (value shl 8) or (buffer[offset + index].toLong() and 0xFF)
+            }
+            return value
         }
 
         private fun readUInt32LittleEndian(buffer: ByteArray, offset: Int): Long {
@@ -278,6 +471,12 @@ class UsbMassStorage private constructor(
             buffer[offset + 3] = (value and 0xFF).toByte()
         }
 
+        private fun putUInt64BigEndian(buffer: ByteArray, offset: Int, value: Long) {
+            for (index in 0 until 8) {
+                buffer[offset + 7 - index] = ((value ushr (index * 8)) and 0xFF).toByte()
+            }
+        }
+
         private fun putUInt32LittleEndian(buffer: ByteArray, offset: Int, value: Long) {
             buffer[offset] = (value and 0xFF).toByte()
             buffer[offset + 1] = ((value ushr 8) and 0xFF).toByte()
@@ -287,3 +486,40 @@ class UsbMassStorage private constructor(
     }
 }
 
+/**
+ * Pure Kotlin transfer calculations are isolated so their limits can be
+ * covered by fast local unit tests without a physical USB drive.
+ */
+internal object FlashPlanner {
+    const val MAX_TRANSFER_BYTES = 16 * 1024
+
+    fun blocksNeeded(imageSize: Long, blockSize: Int, capacityBlocks: Long): Long {
+        require(imageSize > 0L) { "The ISO image is empty." }
+        require(blockSize in 1..MAX_TRANSFER_BYTES) { "Unsupported USB sector size: $blockSize bytes." }
+        require(capacityBlocks > 0L) { "USB drive reported an invalid capacity." }
+
+        // Avoid imageSize + blockSize - 1, which can overflow for very large files.
+        val blocks = 1L + ((imageSize - 1L) / blockSize.toLong())
+        require(blocks <= capacityBlocks) { "The selected USB drive is too small for this ISO image." }
+        return blocks
+    }
+
+    fun maxBlocksPerTransfer(blockSize: Int): Int {
+        require(blockSize in 1..MAX_TRANSFER_BYTES) { "Unsupported USB sector size: $blockSize bytes." }
+        return min(MAX_TRANSFER_BYTES / blockSize, 0xFFFF).also {
+            require(it >= 1) { "USB sector size is not supported." }
+        }
+    }
+
+    fun transferSize(blockCount: Int, blockSize: Int): Int {
+        require(blockCount > 0) { "Transfer must contain at least one block." }
+        val bytes = blockCount.toLong() * blockSize.toLong()
+        require(bytes in 1..MAX_TRANSFER_BYTES.toLong()) { "Transfer exceeds the 16 KiB memory limit." }
+        return bytes.toInt()
+    }
+
+    fun progressPercent(completed: Long, total: Long): Int {
+        if (total <= 0L || completed <= 0L) return 0
+        return ((completed.toDouble() / total.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+    }
+}

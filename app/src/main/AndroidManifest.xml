@@ -6,6 +6,8 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:label="KIX USB Flasher"
         android:supportsRtl="true"
         android:theme="@style/AppTheme">

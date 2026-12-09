@@ -549,6 +549,7 @@ class MainActivity : Activity() {
         showStatus("Opening USB drive…")
 
         worker.execute {
+            var cacheSyncSupported = true
             try {
                 val input = contentResolver.openInputStream(uri)
                     ?: throw IOException("Android could not open the selected ISO.")
@@ -563,7 +564,7 @@ class MainActivity : Activity() {
                             statusLabel.text = "USB capacity: " + formatBytes(capacityBytes) + ". Starting flash…"
                         }
                         var lastShownPercent = -1
-                        val cacheSyncSupported = storage.flash(stream, size) { completed, total ->
+                        cacheSyncSupported = storage.flash(stream, size) { completed, total ->
                             val percent = FlashPlanner.progressPercent(completed, total)
                             // Limit UI work to at most one update per percentage point.
                             // This prevents hundreds of thousands of queued UI callbacks on large images.
@@ -582,7 +583,13 @@ class MainActivity : Activity() {
                 postUi {
                     progressBar.progress = 100
                     progressLabel.text = "100%  •  Verification complete"
-                    showStatus("KIX OS image written and read-back verification passed. Safely eject the USB drive.")
+                    showStatus(
+                        if (cacheSyncSupported) {
+                            "KIX OS image written and read-back verification passed. Safely eject the USB drive."
+                        } else {
+                            "KIX OS image written and read-back verified. This drive does not support the optional cache-sync command. Safely eject the USB drive."
+                        }
+                    )
                     Toast.makeText(this, "USB flash completed.", Toast.LENGTH_LONG).show()
                 }
             } catch (error: Exception) {

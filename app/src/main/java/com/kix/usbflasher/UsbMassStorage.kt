@@ -33,6 +33,7 @@ class UsbMassStorage private constructor(
 
     private var nextTag = 1L
     private var use16ByteCommands = false
+    private var cachedCapacity: Capacity? = null
 
     private fun ensureConnected() {
         if (manager.deviceList[device.deviceName] == null) {
@@ -136,7 +137,45 @@ class UsbMassStorage private constructor(
         if (blockSize <= 0L || blockSize > Int.MAX_VALUE) {
             throw IOException("USB drive reported an invalid sector size.")
         }
-        return Capacity(lastLba + 1L, blockSize.toInt())
+        return Capacity(lastLba + 1L, blockSize.toInt()).also { cachedCapacity = it }
+    }
+
+    /** Writes one aligned chunk (maximum 16 KiB) to the given logical block address. */
+    fun writeBlocks(lba: Long, data: ByteArray) {
+        ensureConnected()
+        val capacity = cachedCapacity ?: readCapacity()
+        if (lba < 0L || data.isEmpty() || data.size % capacity.blockSize != 0) {
+            throw IOException("USB write must contain whole logical sectors.")
+        }
+        if (data.size > FlashPlanner.MAX_TRANSFER_BYTES) {
+            throw IOException("USB format write exceeds the 16 KiB transfer limit.")
+        }
+        val blocks = data.size / capacity.blockSize
+        if (lba > capacity.blockCount - blocks.toLong()) {
+            throw IOException("USB format write would exceed the end of the drive.")
+        }
+        execute(writeCommand(lba, blocks), dataOut = data, dataOutLength = data.size)
+    }
+
+    /** Reads a small aligned range for format-metadata read-back verification. */
+    fun readBlocks(lba: Long, blockCount: Int): ByteArray {
+        ensureConnected()
+        val capacity = cachedCapacity ?: readCapacity()
+        if (lba < 0L || blockCount <= 0) throw IOException("Invalid USB read range.")
+        val byteCount = blockCount.toLong() * capacity.blockSize.toLong()
+        if (byteCount > FlashPlanner.MAX_TRANSFER_BYTES.toLong() ||
+            lba > capacity.blockCount - blockCount.toLong()
+        ) {
+            throw IOException("USB read range exceeds the safe transfer limit or drive capacity.")
+        }
+        val buffer = ByteArray(byteCount.toInt())
+        execute(readCommand(lba, blockCount), dataIn = buffer, dataInLength = buffer.size)
+        return buffer
+    }
+
+    fun synchronizeCache() {
+        ensureConnected()
+        execute(byteArrayOf(0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0))
     }
 
     private fun execute(

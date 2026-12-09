@@ -22,6 +22,8 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -40,11 +42,19 @@ class MainActivity : Activity() {
     private lateinit var progressLabel: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var flashButton: Button
+    private lateinit var isoSection: LinearLayout
+    private lateinit var operationSpinner: Spinner
+    private lateinit var partitionOptionsCard: LinearLayout
+    private lateinit var schemeSpinner: Spinner
+    private lateinit var allocationSpinner: Spinner
+    private lateinit var volumeLabelInput: EditText
+    private lateinit var quickFormatCheck: CheckBox
 
     private val worker = Executors.newSingleThreadExecutor()
     private var deviceItems: List<UsbDevice> = emptyList()
     private var selectedDevice: UsbDevice? = null
     private var pendingDevice: UsbDevice? = null
+    private var pendingIsFormat = false
     private var selectedIsoUri: Uri? = null
     private var selectedIsoName = ""
     private var selectedIsoSize = 0L
@@ -81,7 +91,7 @@ class MainActivity : Activity() {
                     val device = usbDeviceFromIntent(event)
                     val granted = event.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
                     if (granted && device != null && device == pendingDevice) {
-                        startFlash(device)
+                        if (pendingIsFormat) startFormat(device) else startFlash(device)
                     } else {
                         pendingDevice = null
                         showStatus("USB permission was not granted.")
@@ -137,7 +147,10 @@ class MainActivity : Activity() {
         root.addView(subtitle, matchWrap())
         addSpace(root, 26)
 
-        root.addView(sectionTitle("1. KIX OS IMAGE"), matchWrap())
+        isoSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        isoSection.addView(sectionTitle("1. KIX OS IMAGE"), matchWrap())
         val fileCard = panel()
         fileLabel = TextView(this).apply {
             text = "No ISO image selected"
@@ -146,15 +159,78 @@ class MainActivity : Activity() {
             setPadding(dp(14), dp(13), dp(14), dp(13))
         }
         fileCard.addView(fileLabel, matchWrap())
-        root.addView(fileCard, matchWidth())
-        addSpace(root, 10)
+        isoSection.addView(fileCard, matchWidth())
+        addSpace(isoSection, 10)
 
         val pickButton = makeButton("SELECT KIX OS ISO", false)
         pickButton.setOnClickListener { chooseIso() }
-        root.addView(pickButton, matchWidth())
+        isoSection.addView(pickButton, matchWidth())
+        root.addView(isoSection, matchWidth())
         addSpace(root, 24)
 
-        root.addView(sectionTitle("2. USB DEVICE (OTG)"), matchWrap())
+        root.addView(sectionTitle("2. OPERATION MODE"), matchWrap())
+        val modeCard = panel()
+        operationSpinner = Spinner(this)
+        val modeAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            listOf("RAW ISO IMAGE — preserve the ISO layout", "FORMAT USB — create a data drive")
+        )
+        modeAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        operationSpinner.adapter = modeAdapter
+        operationSpinner.setOnItemSelectedListener(object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) = Unit
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                updateModeUi()
+            }
+        })
+        modeCard.addView(operationSpinner, matchWidth())
+        root.addView(modeCard, matchWidth())
+
+        partitionOptionsCard = panel().apply {
+            visibility = View.GONE
+        }
+        partitionOptionsCard.addView(sectionTitle("PARTITION TABLE"), matchWrap())
+        schemeSpinner = createSpinner(listOf("MBR — Legacy BIOS / broad compatibility", "GPT — modern UEFI systems"))
+        partitionOptionsCard.addView(schemeSpinner, matchWidth())
+        addSpace(partitionOptionsCard, 8)
+        partitionOptionsCard.addView(sectionTitle("FILE SYSTEM"), matchWrap())
+        partitionOptionsCard.addView(createSpinner(listOf("FAT32")), matchWidth())
+        addSpace(partitionOptionsCard, 8)
+        partitionOptionsCard.addView(sectionTitle("ALLOCATION UNIT"), matchWrap())
+        allocationSpinner = createSpinner(listOf("Automatic", "4 KiB", "8 KiB", "16 KiB", "32 KiB"))
+        partitionOptionsCard.addView(allocationSpinner, matchWidth())
+        addSpace(partitionOptionsCard, 8)
+        partitionOptionsCard.addView(sectionTitle("VOLUME LABEL"), matchWrap())
+        volumeLabelInput = EditText(this).apply {
+            setSingleLine(true)
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.rgb(135, 155, 185))
+            hint = "KIXUSB"
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setBackgroundColor(Color.rgb(12, 27, 49))
+            setText("KIXUSB")
+        }
+        partitionOptionsCard.addView(volumeLabelInput, matchWidth())
+        quickFormatCheck = CheckBox(this).apply {
+            text = "Quick format (faster; old data is not securely erased)"
+            setTextColor(Color.rgb(215, 226, 244))
+            textSize = 12f
+            isChecked = true
+        }
+        partitionOptionsCard.addView(quickFormatCheck, matchWidth())
+        val formatNote = TextView(this).apply {
+            text = "Format-only mode creates a FAT32 data partition. It does NOT copy the ISO or install a bootloader, so it does not make a bootable KIX OS USB."
+            textSize = 11f
+            setTextColor(Color.rgb(255, 196, 112))
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+        }
+        partitionOptionsCard.addView(formatNote, matchWidth())
+        root.addView(partitionOptionsCard, matchWidth())
+        addSpace(root, 24)
+
+        root.addView(sectionTitle("3. USB DEVICE (OTG)"), matchWrap())
         val deviceCard = panel()
         deviceSpinner = Spinner(this).apply {
             setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -179,7 +255,7 @@ class MainActivity : Activity() {
         root.addView(refreshButton, matchWidth())
         addSpace(root, 24)
 
-        root.addView(sectionTitle("3. FLASH AND VERIFY"), matchWrap())
+        root.addView(sectionTitle("4. FLASH AND VERIFY"), matchWrap())
         val warning = TextView(this).apply {
             text = "WARNING: Flashing erases the selected USB drive. Do not disconnect it or close the app during writing."
             textSize = 12f
@@ -214,7 +290,7 @@ class MainActivity : Activity() {
         }
         root.addView(statusLabel, matchWidth())
 
-        flashButton = makeButton("FLASH USB", true)
+        flashButton = makeButton("START USB OPERATION", true)
         flashButton.setOnClickListener { confirmFlash() }
         root.addView(flashButton, matchWidth())
         addSpace(root, 22)
@@ -335,36 +411,68 @@ class MainActivity : Activity() {
         })
     }
 
+    private fun isFormatMode(): Boolean = ::operationSpinner.isInitialized &&
+        operationSpinner.selectedItemPosition == 1
+
     private fun confirmFlash() {
-        val uri = selectedIsoUri
         val device = selectedDevice
-        if (uri == null || selectedIsoSize <= 0L) {
-            showStatus("Select a valid KIX OS ISO first.")
-            return
-        }
         if (device == null) {
             showStatus("Connect and select a compatible USB Mass Storage drive.")
             return
         }
 
         val product = device.productName?.takeIf { it.isNotBlank() } ?: "USB Mass Storage"
+        val formatMode = isFormatMode()
+        val scheme = if (schemeSpinner.selectedItemPosition == 1) "GPT" else "MBR"
+        val description = if (formatMode) {
+            "FORMAT ONLY\nPartition table: $scheme\nFile system: FAT32\nVolume label: " +
+                volumeLabelInput.text.toString().ifBlank { "KIXUSB" } +
+                "\nMode: " + if (quickFormatCheck.isChecked) "Quick format" else "Full zero format"
+        } else {
+            if (selectedIsoUri == null || selectedIsoSize <= 0L) {
+                showStatus("Select a valid KIX OS ISO first.")
+                return
+            }
+            "RAW ISO IMAGE\nImage: $selectedIsoName\nSize: " + formatBytes(selectedIsoSize) +
+                "\nThe image's own partition table and file systems will be preserved."
+        }
+
         AlertDialog.Builder(this)
-            .setTitle("Erase and flash USB?")
+            .setTitle(if (formatMode) "Format USB drive?" else "Erase and flash USB?")
             .setMessage(
-                "Image: " + selectedIsoName + "\nSize: " + formatBytes(selectedIsoSize) +
-                    "\n\nTarget: " + product +
+                description + "\n\nTarget: " + product +
                     "\nVID: " + device.vendorId + "  PID: " + device.productId +
-                    "\n\nEVERYTHING ON THIS USB DRIVE CAN BE ERASED. Continue only if this is the correct USB device."
+                    "\n\nEVERYTHING ON THIS USB DRIVE CAN BE ERASED. " +
+                    if (formatMode) "Format-only mode will not create a bootable drive." else
+                        "The ISO image decides its own MBR/GPT and filesystem layout."
             )
             .setNegativeButton("CANCEL", null)
-            .setPositiveButton("ERASE AND FLASH") { _, _ -> requestUsbPermissionOrFlash(device) }
+            .setPositiveButton(if (formatMode) "FORMAT USB" else "ERASE AND FLASH") { _, _ ->
+                requestUsbPermissionOrFlash(device)
+            }
             .show()
     }
 
-    private fun requestUsbPermissionOrFlash(device: UsbDevice) {
+    private fun updateModeUi() {
+        if (!::isoSection.isInitialized || !::partitionOptionsCard.isInitialized || !::flashButton.isInitialized) return
+        val formatMode = isFormatMode()
+        isoSection.visibility = if (formatMode) View.GONE else View.VISIBLE
+        partitionOptionsCard.visibility = if (formatMode) View.VISIBLE else View.GONE
+        flashButton.text = if (formatMode) "FORMAT USB" else "FLASH ISO TO USB"
+    }
+
+    private fun createSpinner(items: List<String>): Spinner {
+        return Spinner(this).apply {
+            val spinnerAdapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_item, items)
+            spinnerAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            adapter = spinnerAdapter
+        }
+    }
+
+    private fun requestUsbPermissionOrFlash(device: UsbDevice) {\n        pendingIsFormat = isFormatMode()
         pendingDevice = device
         if (usbManager.hasPermission(device)) {
-            startFlash(device)
+            if (pendingIsFormat) startFormat(device) else startFlash(device)
             return
         }
         val intent = Intent(ACTION_USB_PERMISSION).setPackage(packageName)
@@ -440,6 +548,88 @@ class MainActivity : Activity() {
                             "USB disconnected. Flashing stopped and the target may be incomplete. Reconnect it and restart from the beginning."
                         } else {
                             "Flash failed: " + (error.message ?: error.javaClass.simpleName)
+                        }
+                    )
+                }
+            } finally {
+                postUi {
+                    flashing = false
+                    flashingDeviceName = null
+                    activeDeviceDetached = false
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    flashButton.isEnabled = true
+                }
+            }
+        }
+    }
+
+    private fun startFormat(device: UsbDevice) {
+        if (flashing) return
+        if (usbManager.deviceList[device.deviceName] == null) {
+            pendingDevice = null
+            showStatus("The selected USB device is no longer connected. Reconnect it and refresh the device list.")
+            refreshDevices()
+            return
+        }
+
+        val scheme = if (schemeSpinner.selectedItemPosition == 1) UsbPartitionScheme.GPT else UsbPartitionScheme.MBR
+        val clusterBytes = when (allocationSpinner.selectedItemPosition) {
+            1 -> 4096
+            2 -> 8192
+            3 -> 16384
+            4 -> 32768
+            else -> 0
+        }
+        val label = volumeLabelInput.text.toString().ifBlank { "KIXUSB" }
+        val quick = quickFormatCheck.isChecked
+
+        flashing = true
+        flashingDeviceName = device.deviceName
+        activeDeviceDetached = false
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        flashButton.isEnabled = false
+        progressBar.progress = 0
+        progressLabel.text = "0%"
+        showStatus("Opening USB drive for formatting…")
+
+        worker.execute {
+            try {
+                UsbMassStorage.open(usbManager, device).use { storage ->
+                    val capacity = storage.readCapacity()
+                    postUi {
+                        statusLabel.text = "USB capacity: " +
+                            formatBytes(capacity.blockCount * capacity.blockSize.toLong()) +
+                            ". Preparing $scheme / FAT32…"
+                    }
+                    var lastShownPercent = -1
+                    UsbFormatter.format(storage, scheme, label, clusterBytes, quick) { completed, total ->
+                        val percent = FlashPlanner.progressPercent(completed, total)
+                        if (percent != lastShownPercent || completed >= total) {
+                            lastShownPercent = percent
+                            postUi {
+                                progressBar.progress = percent
+                                progressLabel.text = percent.toString() + "%  •  " +
+                                    formatBytes(completed) + " / " + formatBytes(total)
+                                statusLabel.text = "Formatting and verifying FAT32 metadata…"
+                            }
+                        }
+                    }
+                }
+                postUi {
+                    progressBar.progress = 100
+                    progressLabel.text = "100%  •  Format verified"
+                    showStatus("USB formatted successfully as $scheme / FAT32. This is a data drive, not a bootable KIX OS installer.")
+                    Toast.makeText(this, "USB format completed.", Toast.LENGTH_LONG).show()
+                }
+            } catch (error: Exception) {
+                val disconnected = activeDeviceDetached ||
+                    usbManager.deviceList[device.deviceName] == null
+                postUi {
+                    showStatus(
+                        if (disconnected) {
+                            "USB disconnected during formatting. The drive may be incomplete. Reconnect and format it again."
+                        } else {
+                            "Format failed: " + (error.message ?: error.javaClass.simpleName)
                         }
                     )
                 }

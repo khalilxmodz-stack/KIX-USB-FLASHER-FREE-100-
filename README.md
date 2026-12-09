@@ -16,6 +16,20 @@
 - Build for ARMv7 (32-bit) and ARM64.
 - No network permission and no root requirement.
 
+## Operation modes
+
+### Raw ISO image (default)
+
+Writes the selected ISO byte-for-byte from LBA 0 and verifies every written chunk. The partition table and file systems inside the ISO are preserved. MBR/GPT/FAT32 selections do not apply in this mode because replacing the image's own structures could make it unbootable.
+
+### Format USB
+
+Creates one partition using either **MBR** or **GPT**, then formats it as **FAT32**. You can select an automatic or explicit 4/8/16/32 KiB allocation unit, set a volume label, and choose quick or full zero formatting. GPT includes primary and backup headers and partition-entry arrays; MBR uses a single FAT32 LBA partition.
+
+Format-only mode does not copy the ISO, extract its files, or install a bootloader. It creates a regular FAT32 data drive and must not be treated as a bootable KIX OS installer. FAT32 has a per-file size limit of 4 GiB. NTFS and exFAT are not offered because they are not implemented in this version.
+
+Quick format rebuilds the partition and FAT metadata but does not overwrite every old data sector. Full format writes zeroes through the whole new data partition and can take a long time. Both modes erase existing partition information and can destroy all existing files.
+
 ## Important boot-image requirement
 
 Raw flashing copies the ISO byte-for-byte to the beginning of the USB drive. It does **not** convert an ordinary optical ISO into a bootable USB layout. The selected KIX OS image must already contain the required disk/USB boot structures and a bootloader compatible with the target PC (for example, an image with an MBR boot path for Legacy BIOS). The app does not create or repair boot sectors.

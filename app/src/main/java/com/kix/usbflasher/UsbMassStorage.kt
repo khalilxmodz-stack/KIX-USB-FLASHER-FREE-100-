@@ -31,6 +31,13 @@ class UsbMassStorage private constructor(
 
     data class Capacity(val blockCount: Long, val blockSize: Int)
 
+    private class ScsiCommandRejectedException(
+        val opcode: Int,
+        val status: Int
+    ) : IOException(
+        "USB drive rejected SCSI command 0x${opcode.toString(16).padStart(2, '0')} (status $status)."
+    )
+
     private var nextTag = 1L
     private var use16ByteCommands = false
     private var cachedCapacity: Capacity? = null
@@ -173,9 +180,47 @@ class UsbMassStorage private constructor(
         return buffer
     }
 
-    fun synchronizeCache() {
+    /**
+     * Flushes pending writes when the drive supports SYNCHRONIZE CACHE (10).
+     * Some low-cost USB flash controllers reject this optional command even
+     * after every written sector has been read back successfully.
+     * @return true when the flush command is supported, false when sense data
+     * confirms that the command or its field is unsupported.
+     */
+    fun synchronizeCache(): Boolean {
         ensureConnected()
-        execute(byteArrayOf(0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        try {
+            execute(byteArrayOf(0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+            return true
+        } catch (rejected: ScsiCommandRejectedException) {
+            if (rejected.opcode != 0x35 || rejected.status != 1) throw rejected
+
+            val sense = try {
+                execute(
+                    byteArrayOf(0x03, 0, 0, 0, 18, 0),
+                    dataIn = ByteArray(18),
+                    dataInLength = 18
+                ) ?: throw IOException("The drive returned no SCSI sense data.")
+            } catch (senseError: Exception) {
+                throw IOException(
+                    "USB drive rejected SYNCHRONIZE CACHE and did not provide valid sense details. " +
+                        "The data was written and verified, but cache flushing could not be confirmed.",
+                    senseError
+                )
+            }
+
+            if (isUnsupportedSynchronizeCacheSense(sense)) return false
+
+            val details = decodeSense(sense)?.let {
+                "sense key 0x${it.senseKey.toString(16)}, ASC 0x${it.asc.toString(16)}, " +
+                    "ASCQ 0x${it.ascq.toString(16)}"
+            } ?: "invalid or unsupported sense data"
+            throw IOException(
+                "USB drive failed to synchronize its write cache ($details). " +
+                    "The format was not marked complete.",
+                rejected
+            )
+        }
     }
 
     private fun execute(
@@ -245,7 +290,7 @@ class UsbMassStorage private constructor(
             throw IOException("USB Mass Storage transport reported a phase error. The flash was stopped.")
         }
         if (status != 0) {
-            throw IOException("USB drive rejected a SCSI command (status $status).")
+            throw ScsiCommandRejectedException(cdb[0].toInt() and 0xFF, status)
         }
         if (residue != 0L) {
             throw IOException("USB drive completed a command with $residue bytes missing.")
@@ -397,6 +442,34 @@ class UsbMassStorage private constructor(
         private const val RESET_TIMEOUT_MS = 1000
         private const val CBW_SIGNATURE = 0x43425355L
         private const val CSW_SIGNATURE = 0x53425355L
+
+        internal data class SenseInfo(val senseKey: Int, val asc: Int, val ascq: Int)
+
+        internal fun decodeSense(sense: ByteArray): SenseInfo? {
+            if (sense.isEmpty()) return null
+            return when (sense[0].toInt() and 0x7F) {
+                0x70, 0x71 -> {
+                    if (sense.size < 14) null else SenseInfo(
+                        sense[2].toInt() and 0x0F,
+                        sense[12].toInt() and 0xFF,
+                        sense[13].toInt() and 0xFF
+                    )
+                }
+                0x72, 0x73 -> {
+                    if (sense.size < 4) null else SenseInfo(
+                        sense[1].toInt() and 0x0F,
+                        sense[2].toInt() and 0xFF,
+                        sense[3].toInt() and 0xFF
+                    )
+                }
+                else -> null
+            }
+        }
+
+        internal fun isUnsupportedSynchronizeCacheSense(sense: ByteArray): Boolean {
+            val info = decodeSense(sense) ?: return false
+            return info.senseKey == 0x05 && (info.asc == 0x20 || info.asc == 0x24)
+        }
 
         // Common BOT block-storage command sets. CBI and UAS need different
         // transports and are deliberately excluded rather than misidentified.

@@ -178,7 +178,7 @@ class UsbMassStorage private constructor(
             else -> 0
         }
         cbw[13] = 0 // LUN 0; multi-LUN selection is not exposed in this release.
-        cbw[14] = if (wireCdbLength == 12) 12 else cdb.size.toByte()
+        cbw[14] = if (wireCdbLength == 12) 12.toByte() else cdb.size.toByte()
         System.arraycopy(cdb, 0, cbw, 15, cdb.size)
         transferOut(cbw, cbw.size, "command block")
 

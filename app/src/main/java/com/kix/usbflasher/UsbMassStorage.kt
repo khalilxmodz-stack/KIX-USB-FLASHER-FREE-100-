@@ -48,7 +48,7 @@ class UsbMassStorage private constructor(
         }
     }
 
-    fun flash(input: InputStream, imageSize: Long, onProgress: (Long, Long) -> Unit) {
+    fun flash(input: InputStream, imageSize: Long, onProgress: (Long, Long) -> Unit): Boolean {
         val capacity = readCapacity()
         val blocksNeeded = try {
             FlashPlanner.blocksNeeded(imageSize, capacity.blockSize, capacity.blockCount)
@@ -97,7 +97,10 @@ class UsbMassStorage private constructor(
 
             sourceBytesWritten += validBytes.toLong()
             currentLba += blockCount.toLong()
-            onProgress(sourceBytesWritten, imageSize)
+            // Keep progress below 100% until the final cache-sync step has completed.
+            val reserved = maxOf(1L, imageSize / 100L)
+            val dataPhaseLimit = (imageSize - reserved).coerceAtLeast(0L)
+            onProgress(min(sourceBytesWritten, dataPhaseLimit), imageSize)
         }
 
         if (input.read() != -1) {
@@ -105,7 +108,9 @@ class UsbMassStorage private constructor(
         }
 
         ensureConnected()
-        synchronizeCache()
+        val cacheSyncSupported = synchronizeCache()
+        onProgress(imageSize, imageSize)
+        return cacheSyncSupported
     }
 
     fun readCapacity(): Capacity {

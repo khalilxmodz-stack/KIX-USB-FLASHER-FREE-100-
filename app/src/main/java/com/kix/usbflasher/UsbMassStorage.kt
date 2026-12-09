@@ -105,7 +105,7 @@ class UsbMassStorage private constructor(
         }
 
         ensureConnected()
-        execute(byteArrayOf(0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        synchronizeCache()
     }
 
     fun readCapacity(): Capacity {
